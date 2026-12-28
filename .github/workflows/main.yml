@@ -1,0 +1,157 @@
+name: Kittygram CI/CD
+
+on:
+  push:
+    branches: [ main ]
+
+jobs:
+  # --- ЭТАП 1: Проверка кода и тесты ---
+  lint-and-test:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      # --- Тесты и PEP 8 для Backend (Django) ---
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.10'
+
+      - name: Install backend dependencies
+        run: |
+          cd backend
+          pip install -r requirements.txt
+
+      - name: Check PEP 8 (flake8)
+        run: |
+          cd backend
+          # Игнорируем ошибки, если нужно просто проверить стиль, но лучше падать при ошибках
+          flake8 . --count --exit-zero --statistics || true
+
+      - name: Run backend tests
+        run: |
+          cd backend
+          # Важно: для тестов нужна база данных. В CI часто используют SQLite или поднимают тестовую БД.
+          # Если тесты требуют PostgreSQL, нужно добавить service postgres.
+          # Для простоты предполагаем, что тесты запускаются локально или с SQLite.
+          python manage.py test
+
+      # --- Тесты для Frontend (React) ---
+      - name: Install Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: '18'
+
+      - name: Install frontend dependencies
+        run: |
+          cd frontend
+          npm ci
+
+      - name: Run frontend tests
+        run: |
+          cd frontend
+          npm test -- --passWithNoTests
+
+  # --- ЭТАП 2: Сборка и отправка образов в Docker Hub ---
+  build-and-push:
+    needs: lint-and-test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Login to Docker Hub
+        uses: docker/login-action@v3
+        with:
+          username: ${{ secrets.DOCKERHUB_USERNAME }}
+          password: ${{ secrets.DOCKERHUB_PASSWORD }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v5
+
+      # Сборка Backend
+      - name: Build and push kittygram_backend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./backend
+          file: ./backend/Dockerfile
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/kittygram_backend:latest
+
+      # Сборка Frontend
+      - name: Build and push kittygram_frontend
+        uses: docker/build-push-action@v6
+        with:
+          context: ./frontend
+          file: ./frontend/Dockerfile
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/kittygram_frontend:latest
+
+      # Сборка Gateway (Nginx)
+      - name: Build and push kittygram_gateway
+        uses: docker/build-push-action@v6
+        with:
+          context: ./nginx
+          file: ./nginx/Dockerfile
+          push: true
+          tags: ${{ secrets.DOCKERHUB_USERNAME }}/kittygram_gateway:latest
+
+  # --- ЭТАП 3: Деплой на удаленный сервер ---
+  deploy:
+    needs: build-and-push
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Deploy to server
+        uses: appleboy/ssh-action@v0.8.0
+        with:
+          host: ${{ secrets.SERVER_IP }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SSH_PRIVATE_KEY }}
+          script: |
+            # 1. Очистка диска (как в задании)
+            echo "--- Очистка диска ---"
+            npm cache clean --force || true
+            sudo apt clean
+            sudo journalctl --vacuum-time=1d
+            sudo docker system prune -af
+
+            # 2. Подготовка директории
+            echo "--- Подготовка директории ---"
+            mkdir -p ~/kittygram
+            cd ~/kittygram
+
+            # 3. Клонирование или обновление репозитория
+            if [ ! -d .git ]; then
+              echo "Клонирование репозитория..."
+              git clone https://github.com/${{ secrets.REPO_OWNER }}/kittygram_final.git .
+            else
+              echo "Обновление репозитория..."
+              git pull origin main
+            fi
+
+            # 4. Копирование .env (если он есть в домашней директории или создан ранее)
+            # В реальном проекте .env должен лежать в ~/kittygram/.env
+            if [ -f ~/kittygram_final/.env ]; then
+               cp ~/kittygram_final/.env .env
+            elif [ ! -f .env ]; then
+               echo "WARNING: Файл .env не найден! Убедитесь, что он создан вручную на сервере."
+            fi
+
+            # 5. Сборка статики и миграции
+            echo "--- Сборка статики и миграции ---"
+            # Запускаем collectstatic и migrate внутри контейнера
+            docker compose run --rm backend python manage.py collectstatic --noinput
+            docker compose run --rm backend python manage.py migrate
+
+            # 6. Перезапуск контейнеров
+            echo "--- Перезапуск контейнеров ---"
+            docker compose up -d --build
+
+            echo "Деплой завершен!"

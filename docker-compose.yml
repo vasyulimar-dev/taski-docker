@@ -1,0 +1,35 @@
+# Файл docker-compose.yml
+version: '3'
+
+volumes:
+  pg_data:
+  static:
+
+services:
+  db_new:
+    image: postgres:13
+    env_file: .env
+    volumes:
+      - pg_data:/var/lib/postgresql/data
+  backend:
+    build: ./backend/
+    env_file: .env
+    volumes:
+      - static:/backend_static
+  frontend:
+    image: basil2021/taski_frontend
+    restart: unless-stopped
+    env_file: .env
+    command: tail -f /dev/null
+    volumes:
+      - static_volume:/frontend_static
+
+  gateway:
+    build: ./gateway/
+    env_file: .env
+    volumes:
+      - static:/staticfiles
+    ports:
+      - 8000:80
+    depends_on:
+      - backend
