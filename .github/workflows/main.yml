@@ -120,7 +120,7 @@ jobs:
           push: true
           tags: basil2021/taski_gateway:latest
 
-deploy:
+  deploy:
     runs-on: ubuntu-latest
     needs: 
       - build_and_push_to_docker_hub
